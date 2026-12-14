@@ -11,13 +11,7 @@
     type PresetFileKind,
     type RackPresetFile,
   } from '../../../shared/preset/file';
-  import {
-    canHoverPresetMoveDestination,
-  } from '../../../shared/preset/entry-move';
-  import {
-    arePresetPathsEqual as areEqualRelativePaths,
-    normalizePresetEntrySelection,
-  } from '../../../shared/preset/entry-selection';
+  import { arePresetPathsEqual as areEqualRelativePaths } from '../../../shared/preset/entry-selection';
   import {
     getDeviceBrowserCategory,
     getDeviceBrowserCategoryAccentColorVar,
@@ -35,6 +29,8 @@
     BrowserTreeDeviceNode,
     BrowserTreeNode,
     PendingPresetFolderDraft,
+    PendingPresetFolderNode,
+    VisibleBrowserTreeNode,
     PresetEntrySelectionTarget,
     BrowserTreePresetLeafNode,
     BrowserTreePresetFolderNode,
@@ -48,7 +44,6 @@
     canCopyPresetContextTarget,
     canDeletePresetContextTarget,
     canRenamePresetContextTarget,
-    resolvePresetSelectionContextTarget,
   } from '../../features/context-menu/types';
   import {
     matchesAppShortcut,
@@ -69,7 +64,14 @@
     BrowserPresetMoveDrag,
     type BrowserPresetMoveDestination,
   } from '../../features/browser/preset-move-drag.svelte';
-  import type { BrowserDragBadgeContent } from '../../features/browser/drag-badge';
+  import {
+    isPendingPresetFolderRow,
+    matchesPresetEntrySelection,
+    resolvePresetContextMenuTarget,
+    resolvePresetDragSelection,
+    resolvePresetMoveDestination,
+    resolveSelectedPresetContextMenuTarget,
+  } from '../../features/browser/preset-tree-targets';
   import { hasAdditiveSelectionModifier } from '../../features/selection/ordered-selection';
   import { createPresetPreviewHintController } from '../../features/browser/preset-preview-hint';
   import { resolvePresetFileErrorMessage } from '../../features/browser/preset-file-error';
@@ -84,22 +86,6 @@
     posInSet: number;
     setSize: number;
   }
-
-  interface PendingPresetFolderNode {
-    kind: 'folder';
-    treeKind: 'preset';
-    id: string;
-    label: string;
-    entryKind: 'directory';
-    presetType: PresetFileKind;
-    source: 'user';
-    icon?: string;
-    relativePath: string[];
-    children: [];
-    isPending: true;
-  }
-
-  type VisibleBrowserTreeNode = BrowserTreeNode | PendingPresetFolderNode;
 
   const presetPreviewHintController = createPresetPreviewHintController();
 
@@ -213,11 +199,6 @@
     page: BrowserPage,
   ): PresetFileKind | null =>
     page === 'settings' ? null : PRESET_TYPE_BY_PAGE[page];
-
-  const isPendingPresetFolderRow = (
-    node: VisibleBrowserTreeNode,
-  ): node is PendingPresetFolderNode =>
-    node.kind === 'folder' && 'isPending' in node && node.isPending;
 
   const isEditingPresetFolderRow = (
     node: VisibleBrowserTreeNode,
@@ -571,13 +552,19 @@
   const visibleTreeNodeById = $derived.by(
     () => new Map(visibleRows.map((row) => [row.node.id, row.node])),
   );
-  const visibleTreeRowById = $derived.by(
-    () => new Map(visibleRows.map((row) => [row.node.id, row])),
-  );
   const visibleRowIds = $derived(visibleRows.map((row) => row.node.id));
   const selectedRowIdSet = $derived.by(
     () => new Set(browserSelection.state.selectedRowIds),
   );
+  const getSelectedTreeNodes = (node: VisibleBrowserTreeNode): VisibleBrowserTreeNode[] => {
+    const rowIds = browserSelection.includes(node.id)
+      ? browserSelection.getOrderedSelectedRowIds(visibleRowIds)
+      : [node.id];
+    return rowIds
+      .map((rowId) => visibleTreeNodeById.get(rowId))
+      .filter((item) => item !== undefined);
+  };
+
   const isFolderExpanded = (folderId: string): boolean =>
     expandedFolderIdSet.has(folderId);
 
@@ -657,16 +644,9 @@
     }
 
     if (node.kind === 'device') {
-      const selectedDeviceKinds = browserSelection.includes(node.id)
-        ? browserSelection
-          .getOrderedSelectedRowIds(visibleRowIds)
-          .map((rowId) => visibleTreeNodeById.get(rowId))
-          .filter(
-            (selectedNode): selectedNode is BrowserTreeDeviceNode =>
-              selectedNode?.kind === 'device',
-          )
-          .map((selectedNode) => selectedNode.deviceKind)
-        : [node.deviceKind];
+      const selectedDeviceKinds = getSelectedTreeNodes(node)
+        .filter((item): item is BrowserTreeDeviceNode => item.kind === 'device')
+        .map((item) => item.deviceKind);
       onBrowserPointerDown({
         source: selectedDeviceKinds.length > 1
           ? {
@@ -712,205 +692,21 @@
     void onPresetEntryOpen(node);
   };
 
-  const resolvePresetContextMenuTarget = (
+  const beginPresetDrag = (
     node: VisibleBrowserTreeNode,
-  ): PresetEntryContextTarget | null => {
-    if (node.kind === 'folder' && 'isPending' in node && node.isPending) {
-      return null;
-    }
-
-    if (node.kind === 'preset') {
-      return {
-        kind: 'preset-entry',
-        presetType: node.presetType,
-        source: node.source,
-        relativePath: [...node.relativePath],
-        entryKind: 'file',
-        canShowInfo: node.loadStatus === 'loaded',
-      };
-    }
-
-    if (
-      (
-        node.kind === 'device'
-        || (node.kind === 'folder' && node.treeKind === 'device')
-      )
-      && node.presetDirectoryExists
-    ) {
-      return {
-        kind: 'preset-entry',
-        presetType: 'device',
-        source: 'user',
-        relativePath: [...node.presetRelativePath],
-        entryKind: 'directory',
-        isSystemFolder: true,
-      };
-    }
-
-    if (node.kind === 'folder' && node.treeKind === 'preset') {
-      return {
-        kind: 'preset-entry',
-        presetType: node.presetType,
-        source: node.source,
-        relativePath: [...node.relativePath],
-        entryKind: 'directory',
-        isSystemFolder: node.source === 'bundled',
-      };
-    }
-
-    return null;
+    event: PointerEvent,
+  ): AbortSignal | null => {
+    const move = resolvePresetDragSelection(node, getSelectedTreeNodes(node));
+    if (!move) return null;
+    const { entries, sourceRowIds, sourceNode } = move;
+    return presetMoveDrag.begin(entries, sourceRowIds, {
+      icon: sourceNode ? resolveTreeNodeIcon(sourceNode) : 'select_all',
+      iconStyle: sourceNode ? resolveTreeNodeAccentStyle(sourceNode) : '',
+      label: sourceNode
+        ? resolveTreeNodeLabel(sourceNode)
+        : i18n.t('browser.selectedItems', { count: entries.length }),
+    }, event);
   };
-
-  const resolveSelectedPresetContextMenuTarget = (
-    clickedTarget: PresetEntryContextTarget,
-  ): PresetBrowserContextTarget => {
-    if (clickedTarget.isSystemFolder) {
-      return clickedTarget;
-    }
-
-    const selectedTargets = browserSelection
-      .getOrderedSelectedRowIds(visibleRowIds)
-      .map((rowId) => visibleTreeNodeById.get(rowId))
-      .filter((node): node is VisibleBrowserTreeNode => node !== undefined)
-      .map((node) => resolvePresetContextMenuTarget(node))
-      .filter(
-        (target): target is PresetEntryContextTarget =>
-          target !== null,
-      );
-
-    return resolvePresetSelectionContextTarget(clickedTarget, selectedTargets);
-  };
-
-  const isMovablePresetEntry = (
-    target: PresetEntryContextTarget | null,
-  ): boolean =>
-    target !== null
-    && target.source === 'user'
-    && !target.isSystemFolder
-    && target.relativePath.length > 0;
-
-  const isPresetDragEntry = (
-    target: PresetEntryContextTarget | null,
-  ): target is PresetEntryContextTarget =>
-    isMovablePresetEntry(target)
-    || (
-      target !== null
-      && target.source === 'bundled'
-      && target.entryKind === 'file'
-      && target.relativePath.length > 0
-    );
-
-  const resolvePresetMoveEntries = (
-    node: VisibleBrowserTreeNode,
-  ): {
-    entries: PresetEntryContextTarget[];
-    sourceRowIds: string[];
-    badge: BrowserDragBadgeContent;
-  } | null => {
-    if (node.kind === 'preset' && node.loadStatus === 'error') {
-      return null;
-    }
-
-    const clickedTarget = resolvePresetContextMenuTarget(node);
-    if (!isPresetDragEntry(clickedTarget)) {
-      return null;
-    }
-
-    const selectedRowIds = browserSelection.includes(node.id)
-      ? browserSelection.getOrderedSelectedRowIds(visibleRowIds)
-      : [node.id];
-    const candidates: {
-      rowId: string;
-      node: VisibleBrowserTreeNode;
-      target: PresetEntryContextTarget;
-    }[] = [];
-    for (const rowId of selectedRowIds) {
-      const selectedNode = visibleTreeNodeById.get(rowId);
-      const target = selectedNode
-        ? resolvePresetContextMenuTarget(selectedNode)
-        : null;
-      if (
-        isPresetDragEntry(target)
-        && target.source === clickedTarget.source
-        && target.presetType === clickedTarget.presetType
-        && !(selectedNode.kind === 'preset' && selectedNode.loadStatus === 'error')
-      ) {
-        candidates.push({ rowId, node: selectedNode, target });
-      }
-    }
-    const entries = normalizePresetEntrySelection(
-      candidates.map((candidate) => candidate.target),
-    );
-    if (entries.length === 0) {
-      return null;
-    }
-    const sourceNode = entries.length === 1
-      ? candidates.find(({ target }) => target === entries[0])?.node ?? node
-      : null;
-
-    return {
-      entries,
-      sourceRowIds: candidates.map((candidate) => candidate.rowId),
-      badge: {
-        icon: sourceNode ? resolveTreeNodeIcon(sourceNode) : 'select_all',
-        iconStyle: sourceNode ? resolveTreeNodeAccentStyle(sourceNode) : '',
-        label: sourceNode
-          ? resolveTreeNodeLabel(sourceNode)
-          : i18n.t('browser.selectedItems', { count: entries.length }),
-      },
-    };
-  };
-
-  const resolvePresetMoveDestinationForNode = (
-    node: VisibleBrowserTreeNode,
-  ): BrowserPresetMoveDestination | null => {
-    if (node.kind === 'folder' && 'isPending' in node && node.isPending) {
-      return null;
-    }
-    if (
-      node.kind === 'device'
-      || (node.kind === 'folder' && node.treeKind === 'device')
-    ) {
-      return {
-        presetType: 'device',
-        source: 'user',
-        relativePath: [...node.presetRelativePath],
-        rowId: node.id,
-      };
-    }
-    if (node.kind === 'folder' && node.treeKind === 'preset') {
-      return {
-        presetType: node.presetType,
-        source: node.source,
-        relativePath: [...node.relativePath],
-        rowId: node.id,
-      };
-    }
-
-    return null;
-  };
-
-  const isValidPresetMoveDestination = (
-    destination: BrowserPresetMoveDestination,
-    entries: readonly PresetEntryContextTarget[],
-  ): boolean =>
-    entries.every((entry) => entry.source === 'user')
-    && canHoverPresetMoveDestination(
-      entries,
-      destination,
-    );
-
-  const resolvePresetMoveRootDestination = (
-    presetType: PresetFileKind | null,
-  ): BrowserPresetMoveDestination | null =>
-    presetType
-      ? {
-          presetType,
-          source: 'user',
-          relativePath: [],
-          rowId: null,
-        }
-      : null;
 
   const resolvePresetMoveDestinationAtPoint = (
     clientX: number,
@@ -925,27 +721,7 @@
     const rowElement = element.closest<HTMLElement>('[data-browser-row-id]');
     if (rowElement) {
       const rowId = rowElement.dataset.browserRowId;
-      const row = rowId ? visibleTreeRowById.get(rowId) : null;
-      if (
-        row
-        && (
-          row.node.kind === 'preset'
-          || (row.node.kind === 'folder' && row.node.treeKind === 'preset')
-        )
-        && row.node.source === 'bundled'
-      ) {
-        return null;
-      }
-      const directDestination = row
-        ? resolvePresetMoveDestinationForNode(row.node)
-        : null;
-      if (directDestination) {
-        return isValidPresetMoveDestination(directDestination, entries)
-          ? directDestination
-          : null;
-      }
-
-      return null;
+      return resolvePresetMoveDestination(rowId ? visibleTreeNodeById.get(rowId) : null, entries);
     }
 
     const presetRoot = element.closest<HTMLElement>('[data-preset-root-type]');
@@ -958,10 +734,7 @@
       : isActiveTreeArea
         ? resolvePresetTypeForPage(activePage)
         : null;
-    const destination = resolvePresetMoveRootDestination(presetType);
-    return destination && isValidPresetMoveDestination(destination, entries)
-      ? destination
-      : null;
+    return resolvePresetMoveDestination(presetType, entries);
   };
 
   const presetMoveDrag = new BrowserPresetMoveDrag({
@@ -997,7 +770,10 @@
       selectSingleRow(node.id);
     }
     focusedRowId = node.id;
-    const selectionTarget = resolveSelectedPresetContextMenuTarget(clickedTarget);
+    const selectionTarget = resolveSelectedPresetContextMenuTarget(
+      clickedTarget,
+      getSelectedTreeNodes(node),
+    );
     onOpenContextMenu(
       event.clientX,
       event.clientY,
@@ -1054,16 +830,8 @@
       selectSingleRow(row.node.id);
     }
 
-    const move = !event.shiftKey && !hasAdditiveSelectionModifier(event)
-      ? resolvePresetMoveEntries(row.node)
-      : null;
-    const dragSignal = move
-      ? presetMoveDrag.begin(
-          move.entries,
-          move.sourceRowIds,
-          move.badge,
-          event,
-        )
+    const dragSignal = !event.shiftKey && !hasAdditiveSelectionModifier(event)
+      ? beginPresetDrag(row.node, event)
       : null;
 
     if (row.node.kind !== 'folder') {
@@ -1083,7 +851,7 @@
     const clickedPresetTarget = resolvePresetContextMenuTarget(row.node);
     const selectedPresetTarget = clickedPresetTarget
       ? browserSelection.includes(row.node.id)
-        ? resolveSelectedPresetContextMenuTarget(clickedPresetTarget)
+        ? resolveSelectedPresetContextMenuTarget(clickedPresetTarget, getSelectedTreeNodes(row.node))
         : clickedPresetTarget
       : null;
 
@@ -1235,16 +1003,6 @@
     event.preventDefault();
   };
 
-  const matchesPresetEntrySelection = (
-    row: VisibleTreeRow,
-    entry: PresetEntrySelectionTarget['entries'][number],
-  ): boolean => {
-    const target = resolvePresetContextMenuTarget(row.node);
-    return target?.entryKind === entry.entryKind
-      && target.presetType === entry.presetType
-      && areEqualRelativePaths(target.relativePath, entry.relativePath);
-  };
-
   $effect(() => {
     const nextRootIds = deviceTree
       .map((node: BrowserTreeDeviceFolderNode) => node.id)
@@ -1330,7 +1088,7 @@
     const matches = selectionTarget.entries
       .map((entry: PresetEntrySelectionTarget['entries'][number]) =>
         visibleRows.find((row: VisibleTreeRow) =>
-          matchesPresetEntrySelection(row, entry)))
+          matchesPresetEntrySelection(row.node, entry)))
       .filter(
         (row: VisibleTreeRow | undefined): row is VisibleTreeRow => row !== undefined,
       );

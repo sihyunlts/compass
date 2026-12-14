@@ -63,4 +63,13 @@ export type BrowserTreeNode =
   | BrowserTreeDeviceNode
   | BrowserTreePresetLeafNode;
 
+export interface PendingPresetFolderNode extends BrowserTreePresetFolderNode {
+  entryKind: 'directory';
+  source: 'user';
+  children: [];
+  isPending: true;
+}
+
+export type VisibleBrowserTreeNode = BrowserTreeNode | PendingPresetFolderNode;
+
 export type BrowserPage = 'devices' | 'groups' | 'racks' | 'settings';
