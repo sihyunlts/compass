@@ -10,7 +10,7 @@ import { toPathAffine } from '../../../core/path-transform';
 import type { PathAnchor, PathTransform } from '../../../shared/model';
 import { clamp } from '../../../shared/math';
 import { resolveSoftSnap } from './control-point-editor';
-import type { EditorPoint, SnappedEditorPoint, AxisSnap } from './path-editor-types';
+import type { AlignmentGuides, EditorPoint, SnappedEditorPoint, AxisSnap } from './path-editor-types';
 
 export const COORDINATE_RANGE = PATH_COORDINATE_MAX - PATH_COORDINATE_MIN;
 export const EDITOR_CENTER = PATH_COORDINATE_MIN + COORDINATE_RANGE / 2;
@@ -53,10 +53,12 @@ export const resolveSignedMinimumScale = (
   return (scale < 0 ? -1 : 1) * minimumMagnitude;
 };
 
+export type EditorSize = Pick<DOMRect, 'width' | 'height'>;
+
 export const resolveTransformedVectorLengthPx = (
   pathTransform: Readonly<PathTransform>,
   vector: Readonly<EditorPoint>,
-  rect: DOMRect | undefined,
+  rect: EditorSize | undefined,
 ): number => {
   if (!rect) {
     return 0;
@@ -151,6 +153,11 @@ export const resolveTranslationDelta = (
     : { x: 0, y: delta.y };
 };
 
+export const resolveGuideSnapSignature = ({ x, y }: AlignmentGuides): string | null => [
+  x === null ? '' : `x:${x}`,
+  y === null ? '' : `y:${y}`,
+].filter(Boolean).join('|') || null;
+
 export const resolveEditorPointFromClient = (
   rect: DOMRect | undefined,
   clientX: number,
@@ -180,10 +187,7 @@ export const resolveEditorPointFromClient = (
   );
   return {
     point: { x: roundCoordinate(snappedX.value), y: roundCoordinate(snappedY.value) },
-    snapSignature: [
-      snappedX.target === null ? '' : `x:${snappedX.target}`,
-      snappedY.target === null ? '' : `y:${snappedY.target}`,
-    ].filter(Boolean).join('|') || null,
+    snapSignature: resolveGuideSnapSignature({ x: snappedX.target, y: snappedY.target }),
   };
 };
 

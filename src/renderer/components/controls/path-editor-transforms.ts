@@ -1,4 +1,3 @@
-import type { Bounds } from '../../../core/core-types';
 import {
   applyAffine,
   invertAffine,
@@ -18,101 +17,104 @@ import {
   COORDINATE_RANGE, EDITOR_CENTER, GRID_POSITIONS, SCALE_SNAP_VALUES,
   TRANSFORM_HANDLE_INSET_PERCENT, MIN_PATH_SCALE_SIZE_PX, PATH_TRANSFORM_SNAP_DISTANCE_PX,
   resolveTranslationDelta, resolveTranslatedAxisSnap, resolveTransformAxisSnap,
+  resolveGuideSnapSignature, type EditorSize,
   resolveSignedMinimumScale, resolveTransformedVectorLengthPx, roundCoordinate, toWorldPoint,
 } from './path-editor-geometry';
-import type { AlignmentGuides, EditorPoint } from './path-editor-types';
+import type { AlignmentGuides, AxisSnap, DragTarget, EditorPoint } from './path-editor-types';
 
-export interface PathTransformUpdate {
+type MoveDrag = Extract<DragTarget, { kind: 'path-move' }>;
+type RotationDrag = Extract<DragTarget, { kind: 'path-rotate' }>;
+type ScaleDrag = Extract<DragTarget, { kind: 'path-scale' }>;
+export type PathTransformDrag = MoveDrag | RotationDrag | ScaleDrag;
+
+interface PathTransformOptions {
+  constrain: boolean;
+  snapEnabled: boolean;
+  fromCenter: boolean;
+}
+
+interface PathTransformUpdate {
   transform: PathTransform;
   alignmentGuides: AlignmentGuides;
   snapSignature: string | null;
 }
 
-export const resolvePathMove = (
-  rect: DOMRect | undefined,
-  startTransform: Readonly<PathTransform>,
-  bounds: Bounds,
-  startPoint: EditorPoint,
+const angleFrom = (center: EditorPoint, point: EditorPoint): number =>
+  Math.atan2(point.y - center.y, point.x - center.x);
+
+export const createPathRotationDrag = (
+  transform: Readonly<PathTransform>,
+  center: EditorPoint,
   point: EditorPoint,
-  lockAxis: boolean,
-  snapEnabled: boolean,
-): PathTransformUpdate => {
-  const rawDelta = resolveTranslationDelta(startPoint, point, lockAxis);
-  const rawDeltaX = rawDelta.x;
-  const rawDeltaY = rawDelta.y;
-  const translatedCenterX = ((bounds.minX + bounds.maxX) / 2) + rawDeltaX;
-  const translatedCenterY = ((bounds.minY + bounds.maxY) / 2) + rawDeltaY;
-  const snapXEnabled = snapEnabled && (!lockAxis || rawDeltaX !== 0);
-  const snapYEnabled = snapEnabled && (!lockAxis || rawDeltaY !== 0);
-  const snappedEdgesX = resolveTranslatedAxisSnap(
-    rawDeltaX,
-    [bounds.minX, bounds.maxX],
-    GRID_POSITIONS,
-    rect?.width ?? 0,
-    snapXEnabled,
-  );
-  const snappedEdgesY = resolveTranslatedAxisSnap(
-    rawDeltaY,
-    [bounds.minY, bounds.maxY],
-    GRID_POSITIONS,
-    rect?.height ?? 0,
-    snapYEnabled,
-  );
-  const snappedCenterX = resolveTransformAxisSnap(
-    translatedCenterX,
-    [EDITOR_CENTER],
-    rect?.width ?? 0,
-    snapXEnabled,
-  );
-  const snappedCenterY = resolveTransformAxisSnap(
-    translatedCenterY,
-    [EDITOR_CENTER],
-    rect?.height ?? 0,
-    snapYEnabled,
-  );
-  const centerDeltaX = rawDeltaX + snappedCenterX.value - translatedCenterX;
-  const centerDeltaY = rawDeltaY + snappedCenterY.value - translatedCenterY;
-  const usesCenterX = snappedCenterX.target !== null && (
-    snappedEdgesX.target === null
-    || Math.abs(centerDeltaX - rawDeltaX) <= Math.abs(snappedEdgesX.value - rawDeltaX)
-  );
-  const usesCenterY = snappedCenterY.target !== null && (
-    snappedEdgesY.target === null
-    || Math.abs(centerDeltaY - rawDeltaY) <= Math.abs(snappedEdgesY.value - rawDeltaY)
-  );
-  const requestedDeltaX = usesCenterX ? centerDeltaX : snappedEdgesX.value;
-  const requestedDeltaY = usesCenterY ? centerDeltaY : snappedEdgesY.value;
-  const interactionInset = COORDINATE_RANGE * TRANSFORM_HANDLE_INSET_PERCENT / 100;
-  const startCenterX = (bounds.minX + bounds.maxX) / 2;
-  const startCenterY = (bounds.minY + bounds.maxY) / 2;
-  const deltaX = clamp(
-    requestedDeltaX,
-    PATH_COORDINATE_MIN + interactionInset - startCenterX,
-    PATH_COORDINATE_MAX - interactionInset - startCenterX,
-  );
-  const deltaY = clamp(
-    requestedDeltaY,
-    PATH_COORDINATE_MIN + interactionInset - startCenterY,
-    PATH_COORDINATE_MAX - interactionInset - startCenterY,
-  );
-  const appliesSnapX = Math.abs(deltaX - requestedDeltaX) <= Number.EPSILON;
-  const appliesSnapY = Math.abs(deltaY - requestedDeltaY) <= Number.EPSILON;
-  const alignmentGuides = {
-    x: appliesSnapX ? (usesCenterX ? EDITOR_CENTER : snappedEdgesX.target) : null,
-    y: appliesSnapY ? (usesCenterY ? EDITOR_CENTER : snappedEdgesY.target) : null,
+): RotationDrag => ({
+  kind: 'path-rotate',
+  center,
+  startAngle: angleFrom(center, point),
+  startRotationRadians: Math.atan2(transform.c, transform.a),
+  startTransform: { ...transform },
+});
+
+export const createPathScaleDrag = (
+  transform: Readonly<PathTransform>,
+  handle: { point: EditorPoint; fixedPoint: EditorPoint },
+  pointer: EditorPoint,
+): ScaleDrag => {
+  const { point, fixedPoint } = handle;
+  const world = toWorldPoint(point, transform);
+  return {
+    kind: 'path-scale',
+    fixedPoint,
+    startVector: { x: point.x - fixedPoint.x, y: point.y - fixedPoint.y },
+    startTransform: { ...transform },
+    pointerOffset: { x: world.x - pointer.x, y: world.y - pointer.y },
   };
+};
+
+const resolvePathMoveAxis = (
+  delta: number,
+  min: number,
+  max: number,
+  spanPx: number,
+  snapEnabled: boolean,
+): AxisSnap => {
+  const center = (min + max) / 2;
+  const translatedCenter = center + delta;
+  const edgeSnap = resolveTranslatedAxisSnap(delta, [min, max], GRID_POSITIONS, spanPx, snapEnabled);
+  const centerSnap = resolveTransformAxisSnap(translatedCenter, [EDITOR_CENTER], spanPx, snapEnabled);
+  const centerDelta = delta + centerSnap.value - translatedCenter;
+  const useCenter = centerSnap.target !== null && (
+    edgeSnap.target === null || Math.abs(centerDelta - delta) <= Math.abs(edgeSnap.value - delta)
+  );
+  const requested = useCenter ? centerDelta : edgeSnap.value;
+  const inset = COORDINATE_RANGE * TRANSFORM_HANDLE_INSET_PERCENT / 100;
+  const value = clamp(requested, PATH_COORDINATE_MIN + inset - center, PATH_COORDINATE_MAX - inset - center);
+  const target = useCenter ? EDITOR_CENTER : edgeSnap.target;
+  return { value, target: Math.abs(value - requested) <= Number.EPSILON ? target : null };
+};
+
+const resolvePathMove = (
+  rect: EditorSize | undefined,
+  { startTransform, startBounds: bounds, startPoint }: MoveDrag,
+  point: EditorPoint,
+  { constrain: lockAxis, snapEnabled }: PathTransformOptions,
+): PathTransformUpdate => {
+  const delta = resolveTranslationDelta(startPoint, point, lockAxis);
+  const x = resolvePathMoveAxis(
+    delta.x, bounds.minX, bounds.maxX, rect?.width ?? 0, snapEnabled && (!lockAxis || delta.x !== 0),
+  );
+  const y = resolvePathMoveAxis(
+    delta.y, bounds.minY, bounds.maxY, rect?.height ?? 0, snapEnabled && (!lockAxis || delta.y !== 0),
+  );
+  const alignmentGuides = { x: x.target, y: y.target };
   return {
     alignmentGuides,
-    transform: composePathTransform(
-      toTranslationTransform(deltaX, deltaY),
-      startTransform,
-    ),
-    snapSignature: null,
+    transform: composePathTransform(toTranslationTransform(x.value, y.value), startTransform),
+    snapSignature: resolveGuideSnapSignature(alignmentGuides),
   };
 };
 
 export const resolveSelectedAnchorsMove = (
-  rect: DOMRect | undefined,
+  rect: EditorSize | undefined,
   transform: Readonly<PathTransform>,
   startAnchors: readonly PathAnchor[],
   anchorIds: readonly string[],
@@ -162,16 +164,13 @@ export const resolveSelectedAnchorsMove = (
   };
 };
 
-export const resolvePathRotation = (
-  rect: DOMRect | undefined,
-  startTransform: Readonly<PathTransform>,
-  center: EditorPoint,
-  angle: number,
-  startRotationRadians: number,
+const resolvePathRotation = (
+  rect: EditorSize | undefined,
+  { startTransform, center, startAngle, startRotationRadians }: RotationDrag,
   point: EditorPoint,
-  lockToIncrement: boolean,
-  snapEnabled: boolean,
+  { constrain: lockToIncrement, snapEnabled }: PathTransformOptions,
 ): PathTransformUpdate => {
+  const angle = angleFrom(center, point) - startAngle;
   const requestedRotation = startRotationRadians + angle;
   const radiusPx = rect
     ? Math.hypot(
@@ -201,15 +200,21 @@ export const resolvePathRotation = (
   };
 };
 
-export const resolvePathScale = (
-  rect: DOMRect | undefined,
-  startTransform: Readonly<PathTransform>,
-  fixedPoint: EditorPoint,
-  startVector: EditorPoint,
-  point: EditorPoint,
-  lockAspectRatio: boolean,
-  snapEnabled: boolean,
+const resolvePathScale = (
+  rect: EditorSize | undefined,
+  target: ScaleDrag,
+  pointer: EditorPoint,
+  { constrain: lockAspectRatio, snapEnabled, fromCenter }: PathTransformOptions,
 ): PathTransformUpdate | null => {
+  const { startTransform, pointerOffset } = target;
+  // The pointer offset is in world space, but the pivot and vector are local.
+  const point = { x: pointer.x + pointerOffset.x, y: pointer.y + pointerOffset.y };
+  const startVector = fromCenter
+    ? { x: target.startVector.x / 2, y: target.startVector.y / 2 }
+    : target.startVector;
+  const fixedPoint = fromCenter
+    ? { x: target.fixedPoint.x + startVector.x, y: target.fixedPoint.y + startVector.y }
+    : target.fixedPoint;
   const snapTargets: AlignmentGuides = { x: null, y: null };
   const hasX = Math.abs(startVector.x) > Number.EPSILON;
   const hasY = Math.abs(startVector.y) > Number.EPSILON;
@@ -384,3 +389,18 @@ export const resolvePathScale = (
   return { transform, alignmentGuides: { x: null, y: null }, snapSignature };
 };
 
+export const resolvePathTransformDrag = (
+  rect: EditorSize | undefined,
+  target: PathTransformDrag,
+  point: EditorPoint,
+  options: PathTransformOptions,
+): PathTransformUpdate | null => {
+  switch (target.kind) {
+    case 'path-move':
+      return resolvePathMove(rect, target, point, options);
+    case 'path-rotate':
+      return resolvePathRotation(rect, target, point, options);
+    case 'path-scale':
+      return resolvePathScale(rect, target, point, options);
+  }
+};

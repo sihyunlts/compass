@@ -23,6 +23,7 @@ import {
   COORDINATE_RANGE,
   roundCoordinate,
   resolveEditorPointFromClient,
+  resolveGuideSnapSignature,
   toPlotPoint,
   resolveWorldPathBounds,
   resolveNearestSegmentSample,
@@ -30,11 +31,11 @@ import {
   toLocalPoint as inverseTransformPoint,
 } from './path-editor-geometry';
 import {
-  resolvePathMove,
+  createPathRotationDrag,
+  createPathScaleDrag,
+  resolvePathTransformDrag,
   resolveSelectedAnchorsMove,
-  resolvePathRotation,
-  resolvePathScale,
-  type PathTransformUpdate,
+  type PathTransformDrag,
 } from './path-editor-transforms';
 import type {
   EditorPoint,
@@ -260,13 +261,6 @@ export const createPathEditorController = (input: PathEditorInput) => {
     connectionOriginAnchorId = null;
   };
 
-  const applyTransformUpdate = (update: PathTransformUpdate | null): string | null => {
-    if (!update) return null;
-    alignmentGuides = update.alignmentGuides;
-    emitGeometry(localAnchors, localClosed, false, update.transform);
-    return update.snapSignature;
-  };
-
   const appendAnchor = (
     endpoint: 'start' | 'end',
     point: EditorPoint,
@@ -408,16 +402,7 @@ export const createPathEditorController = (input: PathEditorInput) => {
     if (!point) {
       return;
     }
-    beginDrag(event, {
-      kind: 'path-rotate',
-      center: view.pathSelection.center,
-      startAngle: Math.atan2(
-        point.y - view.pathSelection.center.y,
-        point.x - view.pathSelection.center.x,
-      ),
-      startRotationRadians: Math.atan2(localTransform.c, localTransform.a),
-      startTransform: { ...localTransform },
-    });
+    beginDrag(event, createPathRotationDrag(localTransform, view.pathSelection.center, point));
   };
 
   const beginPathScale = (
@@ -429,20 +414,7 @@ export const createPathEditorController = (input: PathEditorInput) => {
     if (!pointerPoint) {
       return;
     }
-    const actualPoint = toWorldPoint(handle.point);
-    beginDrag(event, {
-      kind: 'path-scale',
-      fixedPoint: handle.fixedPoint,
-      startVector: {
-        x: handle.point.x - handle.fixedPoint.x,
-        y: handle.point.y - handle.fixedPoint.y,
-      },
-      startTransform: { ...localTransform },
-      pointerOffset: {
-        x: actualPoint.x - pointerPoint.x,
-        y: actualPoint.y - pointerPoint.y,
-      },
-    });
+    beginDrag(event, createPathScaleDrag(localTransform, handle, pointerPoint));
   };
 
   const clearEditorFocus = (preserveAppendEndpoint = false): void => {
@@ -720,38 +692,22 @@ export const createPathEditorController = (input: PathEditorInput) => {
     connectionOriginAnchorId = null;
   };
 
-  const updatePathScaleDrag = (
-    target: Extract<DragTarget, { kind: 'path-scale' }>,
+  const updatePathTransformDrag = (
+    target: PathTransformDrag,
     point: EditorPoint,
     event: PointerEvent,
   ): void => {
     pendingMergeTargetId = null;
-    const scalePoint = {
-      x: point.x + target.pointerOffset.x,
-      y: point.y + target.pointerOffset.y,
-    };
-    const scaleFixedPoint = event.altKey
-      ? {
-        x: target.fixedPoint.x + target.startVector.x / 2,
-        y: target.fixedPoint.y + target.startVector.y / 2,
-      }
-      : target.fixedPoint;
-    const scaleStartVector = event.altKey
-      ? {
-        x: target.startVector.x / 2,
-        y: target.startVector.y / 2,
-      }
-      : target.startVector;
-    const scaleSnapSignature = applyTransformUpdate(resolvePathScale(
-      editorEl?.getBoundingClientRect(),
-      target.startTransform,
-      scaleFixedPoint,
-      scaleStartVector,
-      scalePoint,
-      event.shiftKey,
-      !event.ctrlKey,
-    ));
-    snapFeedback.update(scaleSnapSignature);
+    const update = resolvePathTransformDrag(editorEl?.getBoundingClientRect(), target, point, {
+      constrain: event.shiftKey,
+      snapEnabled: !event.ctrlKey,
+      fromCenter: event.altKey,
+    });
+    if (update) {
+      alignmentGuides = update.alignmentGuides;
+      emitGeometry(localAnchors, localClosed, false, update.transform);
+    }
+    snapFeedback.update(update?.snapSignature ?? null);
   };
 
   const updateSelectedAnchorsDrag = (
@@ -774,54 +730,7 @@ export const createPathEditorController = (input: PathEditorInput) => {
       alignmentGuides = update.alignmentGuides;
       emitGeometry(update.anchors, localClosed, false);
     }
-    snapFeedback.update([
-      alignmentGuides.x === null ? '' : `x:${alignmentGuides.x}`,
-      alignmentGuides.y === null ? '' : `y:${alignmentGuides.y}`,
-    ].filter(Boolean).join('|') || null);
-  };
-
-  const updatePathMoveDrag = (
-    target: Extract<DragTarget, { kind: 'path-move' }>,
-    point: EditorPoint,
-    event: PointerEvent,
-  ): void => {
-    pendingMergeTargetId = null;
-    applyTransformUpdate(resolvePathMove(
-      editorEl?.getBoundingClientRect(),
-      target.startTransform,
-      target.startBounds,
-      target.startPoint,
-      point,
-      event.shiftKey,
-      !event.ctrlKey,
-    ));
-    snapFeedback.update([
-      alignmentGuides.x === null ? '' : `x:${alignmentGuides.x}`,
-      alignmentGuides.y === null ? '' : `y:${alignmentGuides.y}`,
-    ].filter(Boolean).join('|') || null);
-  };
-
-  const updatePathRotationDrag = (
-    target: Extract<DragTarget, { kind: 'path-rotate' }>,
-    point: EditorPoint,
-    event: PointerEvent,
-  ): void => {
-    pendingMergeTargetId = null;
-    const angle = Math.atan2(
-      point.y - target.center.y,
-      point.x - target.center.x,
-    ) - target.startAngle;
-    const rotationSnapSignature = applyTransformUpdate(resolvePathRotation(
-      editorEl?.getBoundingClientRect(),
-      target.startTransform,
-      target.center,
-      angle,
-      target.startRotationRadians,
-      point,
-      event.shiftKey,
-      !event.ctrlKey,
-    ));
-    snapFeedback.update(rotationSnapSignature);
+    snapFeedback.update(resolveGuideSnapSignature(alignmentGuides));
   };
 
   const updateAnchorDrag = (
@@ -880,16 +789,12 @@ export const createPathEditorController = (input: PathEditorInput) => {
         updateMarqueeDrag(dragTarget, point);
         break;
       case 'path-scale':
-        updatePathScaleDrag(dragTarget, point, event);
+      case 'path-move':
+      case 'path-rotate':
+        updatePathTransformDrag(dragTarget, point, event);
         break;
       case 'anchors-move':
         updateSelectedAnchorsDrag(dragTarget, point, event);
-        break;
-      case 'path-move':
-        updatePathMoveDrag(dragTarget, point, event);
-        break;
-      case 'path-rotate':
-        updatePathRotationDrag(dragTarget, point, event);
         break;
       case 'anchor':
         updateAnchorDrag(dragTarget, point, event, snappedPoint?.snapSignature ?? null);
