@@ -234,6 +234,7 @@
   :global(.number-field-control > input) {
     width: 100%;
     height: 100%;
+    font-size: var(--text-13);
     border-bottom-right-radius: inherit;
     border-bottom-left-radius: inherit;
   }
